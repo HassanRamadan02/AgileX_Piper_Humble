@@ -1,79 +1,84 @@
 #!/usr/bin/env python3
 # coding=utf-8
 
+import os
 import rclpy
 from rclpy.node import Node
-import mujoco_py
-import os
-import time
-import glfw
-from mujoco_py import MjSim, MjViewer
-from mujoco_py import GlfwContext
+import mujoco
+import mujoco.viewer
 from sensor_msgs.msg import JointState
 from ament_index_python.packages import get_package_share_directory
+
 
 class MujocoModel(Node):
     def __init__(self):
         super().__init__("mujoco_joint_controller")
         self.create_subscription(JointState, "/joint_states", self.joint_state_callback, 10)
 
-        # 初始化 joint_targets 字典
         self.joint_targets = {}
 
         pkg_share_dir = get_package_share_directory('piper_description')
-        model_path = os.path.join(pkg_share_dir, 'mujoco_model', 'piper_no_gripper_description.xml')
-        model_path = os.path.abspath(model_path)
+        model_path = os.path.abspath(
+            os.path.join(pkg_share_dir, 'mujoco_model', 'piper_no_gripper_description.xml')
+        )
+        self.get_logger().info(f"Loading MuJoCo model: {model_path}")
 
-        self.get_logger().info(f"The model path is: {model_path}")
+        self.model = mujoco.MjModel.from_xml_path(model_path)
+        self.data = mujoco.MjData(self.model)
+        self.actuator_ids = {
+            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, i): i
+            for i in range(self.model.nu)
+        }
+        self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
+        self.substeps = 25
+        self._received_first_msg = False
 
-        model = mujoco_py.load_model_from_path(model_path)
-        self.sim = MjSim(model)
-        self.viewer = MjViewer(self.sim)
-
-        self.timer = self.create_timer(0.01, self.control_loop)  # 100Hz 控制循环
-        self.tolerance = 0.05  # 角度误差容忍度
+        self.timer = self.create_timer(0.01, self.control_loop)  # 100 Hz
 
     def joint_state_callback(self, msg):
-        """ 从 ROS 2 /joint_states 话题获取关节角度 """
-        for i, name in enumerate(msg.name):
-            self.joint_targets[name] = msg.position[i]
-        
-        # 确保 joint8 为 joint7 的负值
-        if "joint7" in self.joint_targets:
-            self.joint_targets["joint8"] = -self.joint_targets["joint7"]
+        if not self._received_first_msg:
+            self._received_first_msg = True
+            self.get_logger().info(f"Receiving /joint_states: {list(msg.name)}")
 
-    def pos_ctrl(self, joint_name, target_angle):
-        """ 控制 MuJoCo 关节角度 """
-        if joint_name not in self.sim.model.joint_names:
-            self.get_logger().warn(f"Joint {joint_name} not found in Mujoco model.")
-            return
-        try:
-            joint_id = self.sim.model.get_joint_qpos_addr(joint_name)
-            actuator_id = self.sim.model.actuator_name2id(joint_name)
-            self.sim.data.ctrl[actuator_id] = target_angle
-        except Exception as e:
-            self.get_logger().error(f"Error controlling joint {joint_name}: {e}")
+        for i, name in enumerate(msg.name):
+            if i < len(msg.position):
+                self.joint_targets[name] = msg.position[i]
 
     def control_loop(self):
-        """ 让 MuJoCo 机械臂跟随 ROS 关节状态 """
-        all_reached = True
-        for joint, target_angle in self.joint_targets.items():
-            if joint in self.sim.model.joint_names:
-                joint_id = self.sim.model.get_joint_qpos_addr(joint)
-                current_angle = self.sim.data.qpos[joint_id]
-                if abs(current_angle - target_angle) > self.tolerance:
-                    all_reached = False
-                self.pos_ctrl(joint, target_angle)
-        self.sim.step()
-        self.viewer.render()
+        if not self.viewer.is_running():
+            if rclpy.ok():
+                rclpy.shutdown()
+            return
+
+        with self.viewer.lock():
+            for joint, target_angle in self.joint_targets.items():
+                actuator_id = self.actuator_ids.get(joint)
+                if actuator_id is not None:
+                    self.data.ctrl[actuator_id] = target_angle
+
+            for _ in range(self.substeps):
+                mujoco.mj_step(self.model, self.data)
+
+        self.viewer.sync()
+
+    def close(self):
+        if self.viewer.is_running():
+            self.viewer.close()
 
 
-def main():
-    rclpy.init()
+def main(args=None):
+    rclpy.init(args=args)
     mujoco_node = MujocoModel()
-    rclpy.spin(mujoco_node)
-    mujoco_node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(mujoco_node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mujoco_node.close()
+        mujoco_node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
-if __name__ == "__main__":  
+
+if __name__ == "__main__":
     main()

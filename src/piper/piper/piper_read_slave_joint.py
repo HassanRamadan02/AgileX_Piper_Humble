@@ -123,4 +123,5 @@ def main(args=None):
         pass
     finally:
         piper_single_node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
